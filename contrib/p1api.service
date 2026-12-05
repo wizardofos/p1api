@@ -1,0 +1,20 @@
+# Example systemd unit. systemd supervises the process itself, so the
+# service runs with --foreground instead of daemonizing.
+[Unit]
+Description=DSMR P1 REST API
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=p1api
+Group=dialout
+Environment=DATABASE_URL=postgres://p1api:CHANGE_ME@localhost/p1api
+Environment=P1API_SERIAL_PORT=/dev/ttyUSB0
+Environment=P1API_LISTEN=127.0.0.1:8080
+ExecStart=/usr/local/bin/p1api start --foreground
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
