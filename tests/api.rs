@@ -63,6 +63,9 @@ async fn invalid_query_parameters_are_rejected() {
         "/api/v1/readings?limit=0",
         "/api/v1/readings?limit=100000",
         "/api/v1/readings?order=sideways",
+        "/api/v1/gas?limit=0",
+        "/api/v1/gas/usage?bucket=fortnight",
+        "/api/v1/gas/usage?from=today",
     ] {
         let (status, body) = get(app.clone(), uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");

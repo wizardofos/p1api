@@ -1,10 +1,12 @@
 //! The long-running service: reader task, processor task and HTTP server.
 
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, Utc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -13,7 +15,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::source;
 use crate::state::{Latest, Metrics, SharedState};
-use crate::telegram::{self, ParseError};
+use crate::telegram::{self, ParseError, Reading};
 
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let url = cfg.require_database_url()?;
@@ -58,9 +60,15 @@ async fn shutdown_signal(cancel: CancellationToken) {
 }
 
 /// Validate, parse and store each telegram.
+///
+/// Full readings are stored at most once per `store_interval`. Gas captures
+/// (every 5 minutes) are always stored, once each, also between full
+/// readings, so gas consumption stays complete.
 pub async fn process(mut rx: mpsc::Receiver<Vec<u8>>, db: Db, state: Arc<SharedState>, store_interval: Duration) {
     let m = &state.metrics;
     let mut last_stored: Option<chrono::DateTime<Utc>> = None;
+    // Newest gas capture stored, per M-Bus channel.
+    let mut last_gas: HashMap<i16, DateTime<FixedOffset>> = HashMap::new();
     while let Some(raw) = rx.recv().await {
         Metrics::inc(&m.telegrams_received);
         let reading = match telegram::parse(&raw) {
@@ -87,10 +95,12 @@ pub async fn process(mut rx: mpsc::Receiver<Vec<u8>>, db: Db, state: Arc<SharedS
         if due {
             let raw_text = String::from_utf8_lossy(&raw);
             match db.insert(&reading, &raw_text, received_at).await {
-                Ok(new_id) => {
+                Ok((new_id, gas)) => {
                     id = Some(new_id);
                     last_stored = Some(received_at);
                     Metrics::inc(&m.stored);
+                    m.gas_stored.fetch_add(gas, Ordering::Relaxed);
+                    remember_gas(&mut last_gas, &reading);
                 }
                 Err(e) => {
                     Metrics::inc(&m.store_errors);
@@ -98,7 +108,31 @@ pub async fn process(mut rx: mpsc::Receiver<Vec<u8>>, db: Db, state: Arc<SharedS
                     state.set_error(format!("store failed: {e}"));
                 }
             }
+        } else if has_new_gas(&last_gas, &reading) {
+            match db.insert_gas(&reading, received_at).await {
+                Ok(gas) => {
+                    m.gas_stored.fetch_add(gas, Ordering::Relaxed);
+                    remember_gas(&mut last_gas, &reading);
+                }
+                Err(e) => {
+                    Metrics::inc(&m.store_errors);
+                    tracing::error!("cannot store gas reading: {e}");
+                    state.set_error(format!("store failed: {e}"));
+                }
+            }
         }
         state.set_latest(Latest { id, received_at, reading });
+    }
+}
+
+fn has_new_gas(last: &HashMap<i16, DateTime<FixedOffset>>, r: &Reading) -> bool {
+    r.gas().any(|g| last.get(&g.channel) != g.captured_at.as_ref())
+}
+
+fn remember_gas(last: &mut HashMap<i16, DateTime<FixedOffset>>, r: &Reading) {
+    for g in r.gas() {
+        if let Some(t) = g.captured_at {
+            last.insert(g.channel, t);
+        }
     }
 }

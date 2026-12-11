@@ -139,3 +139,51 @@ fn capture_stream_yields_three_valid_telegrams() {
         .collect();
     assert_eq!(powers, vec![2.315, 2.316, 2.317]);
 }
+
+#[test]
+fn gas_capture_repeats_until_the_next_five_minute_value() {
+    let data = load("gas_capture.txt");
+    let frames = Framer::new().push(&data);
+    assert_eq!(frames.len(), 6);
+    let gas: Vec<_> = frames
+        .iter()
+        .map(|f| {
+            let r = telegram::parse(f).expect("valid CRC");
+            let g: Vec<_> = r.gas().cloned().collect();
+            assert_eq!(g.len(), 1, "one gas meter");
+            assert_eq!(g[0].equipment_id.as_deref(), Some("G0039001950217518"));
+            (g[0].captured_at.unwrap().to_rfc3339(), g[0].value.unwrap())
+        })
+        .collect();
+    assert_eq!(
+        gas,
+        vec![
+            ("2023-12-01T09:55:00+01:00".to_string(), 1000.0),
+            ("2023-12-01T10:00:00+01:00".to_string(), 1000.25),
+            ("2023-12-01T10:00:00+01:00".to_string(), 1000.25),
+            ("2023-12-01T10:05:00+01:00".to_string(), 1000.4),
+            ("2023-12-01T10:10:00+01:00".to_string(), 1000.4),
+            ("2023-12-01T11:00:00+01:00".to_string(), 1001.0),
+        ]
+    );
+}
+
+#[test]
+fn water_meter_is_not_gas() {
+    // The second telegram also carries a water meter (device type 7, m3) on channel 2.
+    let frames = Framer::new().push(&load("gas_capture.txt"));
+    let r = telegram::parse(&frames[1]).unwrap();
+    assert_eq!(r.mbus.len(), 2);
+    let water = r.mbus.iter().find(|m| m.channel == 2).unwrap();
+    assert_eq!((water.device_type, water.unit.as_deref()), (Some(7), Some("m3")));
+    assert!(!water.is_gas());
+    assert_eq!(r.gas().map(|g| g.channel).collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn gas_meter_without_device_type_is_recognised_by_unit() {
+    let raw = b"/X5\r\n\r\n0-1:24.2.1(231201100000W)(01000.250*m3)\r\n!0000\r\n";
+    let r = telegram::parse_unchecked(raw).unwrap();
+    assert!(r.mbus[0].device_type.is_none());
+    assert_eq!(r.gas().count(), 1);
+}

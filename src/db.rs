@@ -38,6 +38,86 @@ pub struct StoredMbusReading {
     pub unit: Option<String>,
 }
 
+/// One gas meter capture (every 5 minutes on a DSMR 5 meter).
+#[derive(Debug, Clone, Serialize)]
+pub struct GasReading {
+    pub channel: i16,
+    pub equipment_id: Option<String>,
+    pub captured_at: DateTime<Utc>,
+    /// Meter reading in m3.
+    pub value_m3: f64,
+    pub received_at: DateTime<Utc>,
+    pub reading_id: Option<i64>,
+}
+
+/// The newest gas capture of a meter, with the flow since the capture
+/// before it.
+#[derive(Debug, Clone, Serialize)]
+pub struct GasLatest {
+    #[serde(flatten)]
+    pub reading: GasReading,
+    pub previous_captured_at: Option<DateTime<Utc>>,
+    pub previous_value_m3: Option<f64>,
+    /// Gas used between the two captures, in m3.
+    pub delta_m3: Option<f64>,
+    /// Average flow between the two captures, in m3 per hour.
+    pub flow_m3_per_hour: Option<f64>,
+}
+
+/// Gas consumption over one period.
+#[derive(Debug, Clone, Serialize)]
+pub struct GasUsage {
+    pub channel: i16,
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+    /// Gas used in the period, in m3.
+    pub consumption_m3: f64,
+    /// Meter reading at the last capture in the period.
+    pub meter_end_m3: f64,
+    /// Number of captures that ended in the period.
+    pub samples: i64,
+}
+
+/// Period length for gas usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bucket {
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl Bucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Bucket::Hour => "hour",
+            Bucket::Day => "day",
+            Bucket::Week => "week",
+            Bucket::Month => "month",
+            Bucket::Year => "year",
+        }
+    }
+}
+
+impl std::str::FromStr for Bucket {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "hour" => Bucket::Hour,
+            "day" => Bucket::Day,
+            "week" => Bucket::Week,
+            "month" => Bucket::Month,
+            "year" => Bucket::Year,
+            other => return Err(format!("invalid `bucket` {other:?}, use hour, day, week, month or year")),
+        })
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RangeQuery {
     pub from: Option<DateTime<FixedOffset>>,
@@ -67,8 +147,9 @@ impl Db {
         sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
     }
 
-    /// Store a reading and its M-Bus values. Returns the new reading id.
-    pub async fn insert(&self, r: &Reading, raw: &str, received_at: DateTime<Utc>) -> Result<i64, sqlx::Error> {
+    /// Store a reading, its M-Bus values and any new gas captures. Returns
+    /// the new reading id and how many new gas captures were stored.
+    pub async fn insert(&self, r: &Reading, raw: &str, received_at: DateTime<Utc>) -> Result<(i64, u64), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let failure_log = serde_json::to_value(&r.power_failure_log).unwrap_or_default();
         let id: i64 = sqlx::query_scalar(
@@ -147,8 +228,19 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
+        let gas = insert_gas(&mut tx, r, Some(id), received_at).await?;
         tx.commit().await?;
-        Ok(id)
+        Ok((id, gas))
+    }
+
+    /// Store only the gas captures of a reading (for telegrams that are not
+    /// stored in full). Captures already stored are skipped. Returns how
+    /// many new captures were stored.
+    pub async fn insert_gas(&self, r: &Reading, received_at: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let n = insert_gas(&mut tx, r, None, received_at).await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
     /// Readings between `from` and `to` on the meter's clock (falling back
@@ -232,6 +324,173 @@ impl Db {
             })
             .collect()
     }
+
+    /// Gas captures, optionally for one channel; `from`/`to` by capture time.
+    pub async fn list_gas(&self, channel: Option<i16>, q: &RangeQuery) -> Result<Vec<GasReading>, sqlx::Error> {
+        let order = if q.descending { "DESC" } else { "ASC" };
+        let sql = format!(
+            r#"SELECT channel, equipment_id, captured_at, value_m3, received_at, reading_id
+               FROM gas_readings
+               WHERE ($1::smallint IS NULL OR channel = $1)
+                 AND ($2::timestamptz IS NULL OR captured_at >= $2)
+                 AND ($3::timestamptz IS NULL OR captured_at <  $3)
+               ORDER BY captured_at {order}, channel {order}
+               LIMIT $4"#
+        );
+        let rows = sqlx::query(&sql)
+            .bind(channel)
+            .bind(q.from)
+            .bind(q.to)
+            .bind(q.limit)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(to_gas).collect()
+    }
+
+    /// The newest capture of every gas meter, with the flow since the
+    /// capture before it (same meter only).
+    pub async fn latest_gas(&self) -> Result<Vec<GasLatest>, sqlx::Error> {
+        let channels: Vec<i16> = sqlx::query_scalar("SELECT DISTINCT channel FROM gas_readings ORDER BY channel")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(channels.len());
+        for channel in channels {
+            let rows = sqlx::query(
+                r#"SELECT channel, equipment_id, captured_at, value_m3, received_at, reading_id
+                   FROM gas_readings WHERE channel = $1
+                   ORDER BY captured_at DESC LIMIT 2"#,
+            )
+            .bind(channel)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut rows = rows.iter().map(to_gas);
+            let Some(reading) = rows.next().transpose()? else { continue };
+            let prev = rows.next().transpose()?.filter(|p| p.equipment_id == reading.equipment_id);
+            let delta = prev.as_ref().map(|p| round3(reading.value_m3 - p.value_m3));
+            let flow = prev.as_ref().zip(delta).and_then(|(p, d)| {
+                let hours = (reading.captured_at - p.captured_at).num_seconds() as f64 / 3600.0;
+                (hours > 0.0).then(|| round3(d / hours))
+            });
+            out.push(GasLatest {
+                previous_captured_at: prev.as_ref().map(|p| p.captured_at),
+                previous_value_m3: prev.as_ref().map(|p| p.value_m3),
+                delta_m3: delta,
+                flow_m3_per_hour: flow,
+                reading,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether Postgres knows the time zone name (e.g. Europe/Amsterdam).
+    pub async fn is_valid_timezone(&self, tz: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+            .bind(tz)
+            .fetch_one(&self.pool)
+            .await
+    }
+
+    /// Gas consumption per hour, day, week, month or year in time zone `tz`.
+    ///
+    /// The gas used between two captures counts towards the period in which
+    /// the later capture's interval ends: a capture at 11:00 holds the
+    /// usage from 10:55 to 11:00, so it counts for the 10:00 hour. `from`
+    /// and `to` select captures in (from, to]. When captures are missing,
+    /// the whole gap counts towards the period of the next capture.
+    pub async fn gas_usage(
+        &self,
+        channel: Option<i16>,
+        bucket: Bucket,
+        tz: &str,
+        q: &RangeQuery,
+    ) -> Result<Vec<GasUsage>, sqlx::Error> {
+        let order = if q.descending { "DESC" } else { "ASC" };
+        let sql = format!(
+            r#"WITH samples AS (
+                   SELECT channel, captured_at, value_m3,
+                          value_m3 - LAG(value_m3) OVER w AS delta
+                   FROM gas_readings
+                   WHERE ($1::smallint IS NULL OR channel = $1)
+                     AND ($3::timestamptz IS NULL OR captured_at <= $3)
+                   WINDOW w AS (PARTITION BY channel, equipment_id ORDER BY captured_at)
+               ),
+               periods AS (
+                   SELECT channel,
+                          date_trunc($4, captured_at - interval '1 microsecond', $5) AS period_start,
+                          GREATEST(delta, 0) AS delta, value_m3
+                   FROM samples
+                   WHERE delta IS NOT NULL
+                     AND ($2::timestamptz IS NULL OR captured_at > $2)
+               )
+               SELECT channel, period_start,
+                      ((period_start AT TIME ZONE $5) + ('1 ' || $4)::interval) AT TIME ZONE $5 AS period_end,
+                      round(sum(delta)::numeric, 3)::float8 AS consumption_m3,
+                      max(value_m3) AS meter_end_m3,
+                      count(*) AS samples
+               FROM periods
+               GROUP BY channel, period_start
+               ORDER BY period_start {order}, channel
+               LIMIT $6"#
+        );
+        let rows = sqlx::query(&sql)
+            .bind(channel)
+            .bind(q.from)
+            .bind(q.to)
+            .bind(bucket.as_str())
+            .bind(tz)
+            .bind(q.limit)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(GasUsage {
+                    channel: row.try_get("channel")?,
+                    period_start: row.try_get("period_start")?,
+                    period_end: row.try_get("period_end")?,
+                    consumption_m3: row.try_get("consumption_m3")?,
+                    meter_end_m3: row.try_get("meter_end_m3")?,
+                    samples: row.try_get("samples")?,
+                })
+            })
+            .collect()
+    }
+}
+
+async fn insert_gas(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    r: &Reading,
+    reading_id: Option<i64>,
+    received_at: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let mut stored = 0;
+    for g in r.gas() {
+        let res = sqlx::query(
+            r#"INSERT INTO gas_readings (channel, equipment_id, captured_at, value_m3, received_at, reading_id)
+               VALUES ($1, $2, $3, $4, $5, $6)
+               ON CONFLICT (channel, captured_at) DO NOTHING"#,
+        )
+        .bind(g.channel)
+        .bind(&g.equipment_id)
+        .bind(g.captured_at)
+        .bind(g.value)
+        .bind(received_at)
+        .bind(reading_id)
+        .execute(&mut **tx)
+        .await?;
+        stored += res.rows_affected();
+    }
+    Ok(stored)
+}
+
+fn to_gas(row: &sqlx::postgres::PgRow) -> Result<GasReading, sqlx::Error> {
+    Ok(GasReading {
+        channel: row.try_get("channel")?,
+        equipment_id: row.try_get("equipment_id")?,
+        captured_at: row.try_get("captured_at")?,
+        value_m3: row.try_get("value_m3")?,
+        received_at: row.try_get("received_at")?,
+        reading_id: row.try_get("reading_id")?,
+    })
 }
 
 /// The raw telegram is the source of truth: re-parse it to rebuild the

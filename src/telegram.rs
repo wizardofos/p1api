@@ -60,6 +60,21 @@ pub struct MbusReading {
     pub unit: Option<String>,
 }
 
+/// EN 13757-3 device type of a gas meter (0-n:24.1.0).
+pub const MBUS_DEVICE_TYPE_GAS: i16 = 3;
+
+impl MbusReading {
+    /// True for a gas meter: device type 3, or, when the meter does not
+    /// send a device type, a value in m3. (Water meters also report m3, but
+    /// they send device type 7.)
+    pub fn is_gas(&self) -> bool {
+        match self.device_type {
+            Some(t) => t == MBUS_DEVICE_TYPE_GAS,
+            None => self.unit.as_deref().is_some_and(|u| u.eq_ignore_ascii_case("m3")),
+        }
+    }
+}
+
 /// A fully parsed DSMR reading. Units: energy in kWh, power in kW,
 /// voltage in V, current in A.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -111,6 +126,15 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<CosemObject>,
     pub crc: u16,
+}
+
+impl Reading {
+    /// Gas meters among the M-Bus devices that carry a capture time and a
+    /// value. Gas meters report every 5 minutes, so the same capture is
+    /// repeated in every telegram until the next one.
+    pub fn gas(&self) -> impl Iterator<Item = &MbusReading> {
+        self.mbus.iter().filter(|m| m.is_gas() && m.captured_at.is_some() && m.value.is_some())
+    }
 }
 
 /// Verify the CRC of a complete telegram (from `/` to the CRC digits).
