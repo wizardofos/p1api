@@ -78,7 +78,27 @@ pub struct GasUsage {
     pub samples: i64,
 }
 
-/// Period length for gas usage.
+/// Electricity used and returned over one period, from the meter's
+/// cumulative counters (1-0:1.8.1/2 and 1-0:2.8.1/2).
+#[derive(Debug, Clone, Serialize)]
+pub struct EnergyUsage {
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+    /// kWh taken from the grid (tariff 1 + tariff 2).
+    pub delivered_kwh: f64,
+    /// kWh fed back to the grid (tariff 1 + tariff 2).
+    pub returned_kwh: f64,
+    /// delivered_kwh - returned_kwh.
+    pub net_kwh: f64,
+    pub delivered_tariff1_kwh: f64,
+    pub delivered_tariff2_kwh: f64,
+    pub returned_tariff1_kwh: f64,
+    pub returned_tariff2_kwh: f64,
+    /// Stored readings in the period.
+    pub samples: i64,
+}
+
+/// Period length for gas and energy usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bucket {
     Hour,
@@ -449,6 +469,95 @@ impl Db {
                     period_end: row.try_get("period_end")?,
                     consumption_m3: row.try_get("consumption_m3")?,
                     meter_end_m3: row.try_get("meter_end_m3")?,
+                    samples: row.try_get("samples")?,
+                })
+            })
+            .collect()
+    }
+}
+
+impl Db {
+    /// Electricity used and returned per hour, day, week, month or year in
+    /// time zone `tz`, from the meter counters of stored readings (by meter
+    /// time, falling back to the time received).
+    ///
+    /// A period's usage is its last counter value minus the last value of
+    /// the period before it. For the first period in the range, the reading
+    /// just before `from` is used; without `from`, the first period counts
+    /// from its own first reading. `from` and `to` select readings in
+    /// (from, to]. Values are rounded to the meter's 0.001 kWh.
+    pub async fn energy_usage(&self, bucket: Bucket, tz: &str, q: &RangeQuery) -> Result<Vec<EnergyUsage>, sqlx::Error> {
+        let order = if q.descending { "DESC" } else { "ASC" };
+        let sql = format!(
+            r#"WITH base AS (
+                   SELECT equipment_id, COALESCE(meter_timestamp, received_at) AS t, FALSE AS anchor,
+                          energy_delivered_tariff1 AS d1, energy_delivered_tariff2 AS d2,
+                          energy_returned_tariff1 AS r1, energy_returned_tariff2 AS r2
+                   FROM readings
+                   WHERE ($1::timestamptz IS NULL OR COALESCE(meter_timestamp, received_at) > $1)
+                     AND ($2::timestamptz IS NULL OR COALESCE(meter_timestamp, received_at) <= $2)
+                   UNION ALL
+                   (SELECT equipment_id, COALESCE(meter_timestamp, received_at), TRUE,
+                           energy_delivered_tariff1, energy_delivered_tariff2,
+                           energy_returned_tariff1, energy_returned_tariff2
+                    FROM readings
+                    WHERE $1::timestamptz IS NOT NULL AND COALESCE(meter_timestamp, received_at) <= $1
+                    ORDER BY COALESCE(meter_timestamp, received_at) DESC
+                    LIMIT 1)
+               ),
+               periods AS (
+                   SELECT equipment_id, anchor,
+                          date_trunc($3, t - interval '1 microsecond', $4) AS period_start,
+                          max(d1) AS d1, max(d2) AS d2, max(r1) AS r1, max(r2) AS r2,
+                          min(d1) AS d1_min, min(d2) AS d2_min, min(r1) AS r1_min, min(r2) AS r2_min,
+                          count(*) AS samples
+                   FROM base
+                   GROUP BY equipment_id, anchor, period_start
+               ),
+               deltas AS (
+                   SELECT anchor, period_start, samples,
+                          GREATEST(COALESCE(d1 - LAG(d1) OVER w, d1 - d1_min), 0) AS d1,
+                          GREATEST(COALESCE(d2 - LAG(d2) OVER w, d2 - d2_min), 0) AS d2,
+                          GREATEST(COALESCE(r1 - LAG(r1) OVER w, r1 - r1_min), 0) AS r1,
+                          GREATEST(COALESCE(r2 - LAG(r2) OVER w, r2 - r2_min), 0) AS r2
+                   FROM periods
+                   WINDOW w AS (PARTITION BY equipment_id ORDER BY period_start, anchor DESC)
+               )
+               SELECT period_start,
+                      ((period_start AT TIME ZONE $4) + ('1 ' || $3)::interval) AT TIME ZONE $4 AS period_end,
+                      COALESCE(sum(d1), 0) AS d1, COALESCE(sum(d2), 0) AS d2,
+                      COALESCE(sum(r1), 0) AS r1, COALESCE(sum(r2), 0) AS r2,
+                      sum(samples)::bigint AS samples
+               FROM deltas
+               WHERE NOT anchor
+               GROUP BY period_start
+               ORDER BY period_start {order}
+               LIMIT $5"#
+        );
+        let rows = sqlx::query(&sql)
+            .bind(q.from)
+            .bind(q.to)
+            .bind(bucket.as_str())
+            .bind(tz)
+            .bind(q.limit)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let d1: f64 = row.try_get("d1")?;
+                let d2: f64 = row.try_get("d2")?;
+                let r1: f64 = row.try_get("r1")?;
+                let r2: f64 = row.try_get("r2")?;
+                Ok(EnergyUsage {
+                    period_start: row.try_get("period_start")?,
+                    period_end: row.try_get("period_end")?,
+                    delivered_kwh: round3(d1 + d2),
+                    returned_kwh: round3(r1 + r2),
+                    net_kwh: round3(d1 + d2 - r1 - r2),
+                    delivered_tariff1_kwh: round3(d1),
+                    delivered_tariff2_kwh: round3(d2),
+                    returned_tariff1_kwh: round3(r1),
+                    returned_tariff2_kwh: round3(r2),
                     samples: row.try_get("samples")?,
                 })
             })

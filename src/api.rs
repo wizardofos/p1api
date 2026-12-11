@@ -12,6 +12,7 @@
 //! | GET    | /api/v1/gas                   | Gas captures (one per 5 minutes)              |
 //! | GET    | /api/v1/gas/latest            | Newest gas capture per meter, with flow       |
 //! | GET    | /api/v1/gas/usage             | Gas used per hour/day/week/month/year         |
+//! | GET    | /api/v1/energy/usage          | kWh used and returned per period              |
 
 use std::sync::Arc;
 
@@ -49,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/gas", get(list_gas))
         .route("/api/v1/gas/latest", get(latest_gas))
         .route("/api/v1/gas/usage", get(gas_usage))
+        .route("/api/v1/energy/usage", get(energy_usage))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -127,9 +129,9 @@ pub struct ListParams {
     pub channel: Option<i16>,
     #[serde(default)]
     pub objects: bool,
-    /// Gas usage only: hour, day (default), week, month or year.
+    /// Usage only: hour, day (default), week, month or year.
     pub bucket: Option<String>,
-    /// Gas usage only: IANA time zone for period boundaries, default Europe/Amsterdam.
+    /// Usage only: IANA time zone for period boundaries, default Europe/Amsterdam.
     pub tz: Option<String>,
 }
 
@@ -202,12 +204,25 @@ async fn latest_gas(State(s): State<AppState>) -> Result<Response, ApiError> {
 
 pub const DEFAULT_TIMEZONE: &str = "Europe/Amsterdam";
 
-async fn gas_usage(State(s): State<AppState>, Query(p): Query<ListParams>) -> Result<Response, ApiError> {
-    let q = p.range()?;
-    let bucket: Bucket = p.bucket.as_deref().unwrap_or("day").parse().map_err(ApiError::BadRequest)?;
-    let tz = p.tz.as_deref().unwrap_or(DEFAULT_TIMEZONE);
-    if !s.db.is_valid_timezone(tz).await? {
-        return Err(ApiError::BadRequest(format!("unknown time zone {tz:?}")));
+impl ListParams {
+    /// Range, bucket and time zone for the usage endpoints.
+    async fn usage(&self, db: &Db) -> Result<(RangeQuery, Bucket, &str), ApiError> {
+        let q = self.range()?;
+        let bucket: Bucket = self.bucket.as_deref().unwrap_or("day").parse().map_err(ApiError::BadRequest)?;
+        let tz = self.tz.as_deref().unwrap_or(DEFAULT_TIMEZONE);
+        if !db.is_valid_timezone(tz).await? {
+            return Err(ApiError::BadRequest(format!("unknown time zone {tz:?}")));
+        }
+        Ok((q, bucket, tz))
     }
+}
+
+async fn gas_usage(State(s): State<AppState>, Query(p): Query<ListParams>) -> Result<Response, ApiError> {
+    let (q, bucket, tz) = p.usage(&s.db).await?;
     Ok(Json(s.db.gas_usage(p.channel, bucket, tz, &q).await?).into_response())
+}
+
+async fn energy_usage(State(s): State<AppState>, Query(p): Query<ListParams>) -> Result<Response, ApiError> {
+    let (q, bucket, tz) = p.usage(&s.db).await?;
+    Ok(Json(s.db.energy_usage(bucket, tz, &q).await?).into_response())
 }

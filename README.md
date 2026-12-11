@@ -85,6 +85,7 @@ Log level: `RUST_LOG` (default `info,sqlx=warn`).
 | GET | `/api/v1/mbus` | M-Bus values such as gas: `channel`, `from`, `to` (by capture time), `limit`, `order` |
 | GET | `/api/v1/gas` | Gas captures, one per 5 minutes: `channel`, `from`, `to` (by capture time), `limit`, `order` |
 | GET | `/api/v1/gas/latest` | Newest capture per gas meter, with `delta_m3` and `flow_m3_per_hour` since the capture before |
+| GET | `/api/v1/energy/usage` | Electricity per period from the meter counters: `delivered_kwh`, `returned_kwh`, `net_kwh` and per tariff. Same `bucket`, `tz`, `from`, `to`, `limit`, `order` as `/gas/usage` |
 | GET | `/api/v1/gas/usage` | Gas used per period: `bucket` (`hour`, `day` default, `week`, `month`, `year`), `tz` (default `Europe/Amsterdam`), `channel`, `from`, `to`, `limit`, `order` |
 
 Add `objects=true` to reading endpoints to include every raw OBIS object.
@@ -98,7 +99,18 @@ curl "localhost:8080/api/v1/readings?from=2024-01-01T00:00:00Z&to=2024-01-02T00:
 curl "localhost:8080/api/v1/mbus?channel=1&order=desc&limit=1"
 curl localhost:8080/api/v1/gas/latest
 curl "localhost:8080/api/v1/gas/usage?bucket=hour&from=2024-01-01T00:00:00Z"
+curl "localhost:8080/api/v1/energy/usage?bucket=month&from=2024-01-01T00:00:00Z"
 ```
+
+### Electricity usage
+
+`/energy/usage` reads the cumulative counters (`1-0:1.8.1`/`1.8.2` delivered,
+`1-0:2.8.1`/`2.8.2` returned) of stored readings, by meter time. A period's
+usage is its last counter value minus the last value of the period before.
+For the first period, the reading just before `from` is the starting point;
+without `from`, the first period counts from its own first reading. `from`
+and `to` select readings in (from, to]. With `--store-interval-secs`,
+usage between two stored readings counts for the period of the later one.
 
 ### Gas
 
