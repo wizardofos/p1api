@@ -9,6 +9,9 @@
 //! | GET    | /api/v1/readings/{id}         | One stored reading                            |
 //! | GET    | /api/v1/readings/{id}/raw     | The raw telegram as received                  |
 //! | GET    | /api/v1/mbus                  | M-Bus values (gas, water…), `channel` filter  |
+//! | GET    | /api/v1/gas                   | Gas captures (one per 5 minutes)              |
+//! | GET    | /api/v1/gas/latest            | Newest gas capture per meter, with flow       |
+//! | GET    | /api/v1/gas/usage             | Gas used per hour/day/week/month/year         |
 
 use std::sync::Arc;
 
@@ -22,7 +25,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::trace::TraceLayer;
 
-use crate::db::{Db, RangeQuery};
+use crate::db::{Bucket, Db, RangeQuery};
 use crate::state::SharedState;
 
 pub const DEFAULT_LIMIT: i64 = 100;
@@ -43,6 +46,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/readings/{id}", get(get_reading))
         .route("/api/v1/readings/{id}/raw", get(get_raw))
         .route("/api/v1/mbus", get(list_mbus))
+        .route("/api/v1/gas", get(list_gas))
+        .route("/api/v1/gas/latest", get(latest_gas))
+        .route("/api/v1/gas/usage", get(gas_usage))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -121,6 +127,10 @@ pub struct ListParams {
     pub channel: Option<i16>,
     #[serde(default)]
     pub objects: bool,
+    /// Gas usage only: hour, day (default), week, month or year.
+    pub bucket: Option<String>,
+    /// Gas usage only: IANA time zone for period boundaries, default Europe/Amsterdam.
+    pub tz: Option<String>,
 }
 
 impl ListParams {
@@ -175,4 +185,29 @@ async fn get_raw(State(s): State<AppState>, Path(id): Path<i64>) -> Result<Respo
 async fn list_mbus(State(s): State<AppState>, Query(p): Query<ListParams>) -> Result<Response, ApiError> {
     let q = p.range()?;
     Ok(Json(s.db.list_mbus(p.channel, &q).await?).into_response())
+}
+
+async fn list_gas(State(s): State<AppState>, Query(p): Query<ListParams>) -> Result<Response, ApiError> {
+    let q = p.range()?;
+    Ok(Json(s.db.list_gas(p.channel, &q).await?).into_response())
+}
+
+async fn latest_gas(State(s): State<AppState>) -> Result<Response, ApiError> {
+    let latest = s.db.latest_gas().await?;
+    if latest.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(latest).into_response())
+}
+
+pub const DEFAULT_TIMEZONE: &str = "Europe/Amsterdam";
+
+async fn gas_usage(State(s): State<AppState>, Query(p): Query<ListParams>) -> Result<Response, ApiError> {
+    let q = p.range()?;
+    let bucket: Bucket = p.bucket.as_deref().unwrap_or("day").parse().map_err(ApiError::BadRequest)?;
+    let tz = p.tz.as_deref().unwrap_or(DEFAULT_TIMEZONE);
+    if !s.db.is_valid_timezone(tz).await? {
+        return Err(ApiError::BadRequest(format!("unknown time zone {tz:?}")));
+    }
+    Ok(Json(s.db.gas_usage(p.channel, bucket, tz, &q).await?).into_response())
 }

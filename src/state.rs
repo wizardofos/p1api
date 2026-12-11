@@ -17,6 +17,8 @@ pub struct Metrics {
     pub stored: AtomicU64,
     pub store_errors: AtomicU64,
     pub bytes_discarded: AtomicU64,
+    /// Gas captures (one per 5 minutes) stored.
+    pub gas_stored: AtomicU64,
 }
 
 impl Metrics {
@@ -88,6 +90,7 @@ impl SharedState {
             parse_errors: get(&m.parse_errors),
             stored: get(&m.stored),
             store_errors: get(&m.store_errors),
+            gas_stored: get(&m.gas_stored),
             bytes_discarded: get(&m.bytes_discarded),
             last_error_at: last_error.as_ref().map(|e| e.0),
             last_error: last_error.map(|e| e.1),
@@ -110,6 +113,7 @@ pub struct StatusReport {
     pub parse_errors: u64,
     pub stored: u64,
     pub store_errors: u64,
+    pub gas_stored: u64,
     pub bytes_discarded: u64,
     pub last_error_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
